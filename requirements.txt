@@ -1,0 +1,11 @@
+yfinance
+jugaad-data
+requests
+pandas
+numpy
+google-generativeai
+groq
+streamlit
+python-dotenv
+loguru
+pytest
