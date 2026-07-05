@@ -1,5 +1,5 @@
 # ── Universe ──────────────────────────────────────────
-UNIVERSE_PATH = "data/universe/nifty500.csv"
+UNIVERSE_PATH = "data/universe/ind_nifty500list.csv"
 RESULTS_PATH = "data/results/"
 
 # ── Market Regime ─────────────────────────────────────
