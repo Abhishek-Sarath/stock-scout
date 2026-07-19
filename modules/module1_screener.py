@@ -191,3 +191,175 @@ def run_technical_filter(df, regime):
     print(f"{len(filtered)} stocks passed technical filter.")
 
     return filtered
+
+from config.config import (
+    ROE_MIN_STRICT, ROE_MIN_BORDERLINE,
+    DE_MAX_DEFAULT, DE_MAX_CAPEX_HEAVY,
+    FUNDAMENTAL_MIN_STRICT, FUNDAMENTAL_MIN_BORDERLINE
+)
+
+CAPEX_HEAVY_SECTORS = [
+    'Power', 'Construction', 'Construction Materials',
+    'Realty', 'Capital Goods', 'Metals & Mining',
+    'Oil Gas & Consumable Fuels'
+]
+
+FINANCIAL_SECTORS = ['Financial Services']
+
+def _get_fundamentals(ticker):
+    """Fetch and calculate fundamental metrics for one stock."""
+    try:
+        stock = yf.Ticker(f"{ticker}.NS")
+        fin = stock.financials
+        bs = stock.balance_sheet
+        cf = stock.cashflow
+
+        # ROE 3yr average
+        net_incomes = fin.loc['Net Income'].iloc[:3]
+        equities = bs.loc['Stockholders Equity'].iloc[:3]
+        roe_3yr = ((net_incomes / equities) * 100).mean()
+
+        # D/E current
+        total_debt = bs.loc['Total Debt'].iloc[0]
+        equity = bs.loc['Stockholders Equity'].iloc[0]
+        de_current = total_debt / equity
+
+        # D/E trend
+        de_years = bs.loc['Total Debt'].iloc[:3] / bs.loc['Stockholders Equity'].iloc[:3]
+        if de_years.iloc[0] < de_years.iloc[1]:
+            de_trend = 'IMPROVING'
+        elif de_years.iloc[0] > de_years.iloc[1]:
+            de_trend = 'DETERIORATING'
+        else:
+            de_trend = 'STABLE'
+
+        # FCF
+        fcf = cf.loc['Free Cash Flow'].iloc[0]
+        fcf_cr = fcf / 1e7
+
+        # Revenue growth
+        rev_latest = fin.loc['Total Revenue'].iloc[0]
+        rev_prior = fin.loc['Total Revenue'].iloc[1]
+        rev_growth = (rev_latest - rev_prior) / rev_prior * 100
+
+        # Operating profit growth
+        op_latest = fin.loc['Operating Income'].iloc[0]
+        op_prior = fin.loc['Operating Income'].iloc[1]
+        op_growth = (op_latest - op_prior) / op_prior * 100
+
+        # Margin trend
+        revenue = fin.loc['Total Revenue']
+        op_income = fin.loc['Operating Income']
+        margins = (op_income / revenue * 100).iloc[:3]
+        if margins.iloc[0] > margins.iloc[1]:
+            margin_trend = 'EXPANDING'
+        elif margins.iloc[0] < margins.iloc[1]:
+            margin_trend = 'CONTRACTING'
+        else:
+            margin_trend = 'STABLE'
+
+        return {
+            'roe_3yr': round(roe_3yr, 2),
+            'de_current': round(de_current, 2),
+            'de_trend': de_trend,
+            'fcf_cr': round(fcf_cr, 0),
+            'rev_growth_pct': round(rev_growth, 2),
+            'op_growth_pct': round(op_growth, 2),
+            'margin_trend': margin_trend,
+            'data_completeness': 'FULL'
+        }
+
+    except Exception as e:
+        return {
+            'roe_3yr': None, 'de_current': None, 'de_trend': None,
+            'fcf_cr': None, 'rev_growth_pct': None, 'op_growth_pct': None,
+            'margin_trend': None, 'data_completeness': 'PARTIAL'
+        }
+
+
+def run_fundamental_filter(df):
+    """Filter stocks using ROE, D/E, FCF, revenue and operating profit growth."""
+    strict_pass = []
+    borderline_pass = []
+
+    for _, row in df.iterrows():
+        ticker = row['ticker']
+        sector = row['sector']
+
+        # Financial services — skip hard filters, route to borderline
+        if sector in FINANCIAL_SECTORS:
+            result = row.copy()
+            result['quality_tag'] = 'BORDERLINE_PASS'
+            result['relaxed_criteria'] = None
+            result['manual_review'] = 'FINANCIAL SERVICES — sector metrics unavailable'
+            result['data_completeness'] = 'PARTIAL'
+            result['roe_3yr'] = None
+            result['de_current'] = None
+            result['de_trend'] = None
+            result['fcf_cr'] = None
+            result['rev_growth_pct'] = None
+            result['op_growth_pct'] = None
+            result['margin_trend'] = None
+            borderline_pass.append(result)
+            continue
+
+        # Fetch fundamentals
+        metrics = _get_fundamentals(ticker)
+
+        # If all data missing — skip
+        if metrics['data_completeness'] == 'PARTIAL' and metrics['roe_3yr'] is None:
+            result = row.copy()
+            for key, value in metrics.items():
+                result[key] = value
+            result['quality_tag'] = 'PARTIAL'
+            result['relaxed_criteria'] = None
+            result['manual_review'] = None
+            borderline_pass.append(result)
+            continue
+
+        # Sector specific D/E threshold
+        de_threshold = DE_MAX_CAPEX_HEAVY if sector in CAPEX_HEAVY_SECTORS else DE_MAX_DEFAULT
+
+        # Score each criteria
+        pass_roe = metrics['roe_3yr'] is not None and metrics['roe_3yr'] > ROE_MIN_STRICT
+        pass_de = metrics['de_current'] is not None and metrics['de_current'] < de_threshold
+        pass_fcf = metrics['fcf_cr'] is not None and metrics['fcf_cr'] > 0
+        pass_rev = metrics['rev_growth_pct'] is not None and metrics['rev_growth_pct'] > 5
+        pass_op = metrics['op_growth_pct'] is not None and metrics['op_growth_pct'] > 0
+
+        score = sum([pass_roe, pass_de, pass_fcf, pass_rev, pass_op])
+
+        result = row.copy()
+        for key, value in metrics.items():
+            result[key] = value
+        result['manual_review'] = None
+
+        # Strict pass — all 5
+        if score == FUNDAMENTAL_MIN_STRICT:
+            result['quality_tag'] = 'STRICT_PASS'
+            result['relaxed_criteria'] = None
+            strict_pass.append(result)
+
+        # Borderline pass — 4 of 5
+        elif score >= FUNDAMENTAL_MIN_BORDERLINE:
+            failed = []
+            if not pass_roe: failed.append(f"ROE={metrics['roe_3yr']:.1f}%")
+            if not pass_de: failed.append(f"D/E={metrics['de_current']:.2f}")
+            if not pass_fcf: failed.append(f"FCF={metrics['fcf_cr']:.0f}Cr")
+            if not pass_rev: failed.append(f"RevGrowth={metrics['rev_growth_pct']:.1f}%")
+            if not pass_op: failed.append(f"OpGrowth={metrics['op_growth_pct']:.1f}%")
+            result['quality_tag'] = 'BORDERLINE_PASS'
+            result['relaxed_criteria'] = ', '.join(failed)
+            borderline_pass.append(result)
+
+        # Rejected — less than 4
+        else:
+            continue
+
+    df_strict = pd.DataFrame(strict_pass).reset_index(drop=True)
+    df_borderline = pd.DataFrame(borderline_pass).reset_index(drop=True)
+
+    print(f"{len(df_strict)} stocks — STRICT PASS")
+    print(f"{len(df_borderline)} stocks — BORDERLINE PASS")
+
+    return df_strict, df_borderline
