@@ -127,7 +127,7 @@ def run_technical_filter(df, regime):
     tickers = working["yf_ticker"].tolist()
     price_data = yf.download(
         tickers,
-        period="1y",
+        period="5y",
         group_by="ticker",
         auto_adjust=True,
         progress=False,
