@@ -176,3 +176,81 @@ def get_price_levels(ticker):
     except Exception:
         return None
 
+def get_relative_strength(ticker, sector):
+    """Calculate stock returns vs Nifty 500 and sector index over 1M, 3M, 6M."""
+    try:
+        from datetime import datetime, timedelta
+        end = datetime.today()
+        start = end - timedelta(days=365)
+
+        SECTOR_INDEX_MAP = {
+            'Metals & Mining': '^CNXMETAL',
+            'Automobile and Auto Components': '^CNXAUTO',
+            'Healthcare': '^CNXPHARMA',
+            'Information Technology': '^CNXIT',
+            'Fast Moving Consumer Goods': '^CNXFMCG',
+            'Financial Services': '^NSEBANK',
+            'Power': '^CNXENERGY',
+            'Oil Gas & Consumable Fuels': '^CNXENERGY',
+            'Consumer Durables': '^CNXCONSUMPTION',
+            'Capital Goods': '^CNXINFRA',
+            'Construction': '^CNXINFRA',
+            'Realty': '^CNXREALTY',
+        }
+
+        sector_ticker = SECTOR_INDEX_MAP.get(sector, None)
+
+        stock_hist = yf.download(f"{ticker}.NS", start=start, end=end, progress=False)['Close'].squeeze()
+        nifty_hist = yf.download('^CRSLDX', start=start, end=end, progress=False)['Close'].squeeze()
+
+        sector_hist = None
+        if sector_ticker:
+            sector_hist = yf.download(sector_ticker, start=start, end=end, progress=False)['Close'].squeeze()
+
+        def pct_return(series, days):
+            if series is None or len(series) < days:
+                return None
+            return round(float((series.iloc[-1] - series.iloc[-days]) / series.iloc[-days] * 100), 1)
+
+        stock_1m = pct_return(stock_hist, 21)
+        stock_3m = pct_return(stock_hist, 63)
+        stock_6m = pct_return(stock_hist, 126)
+
+        nifty_1m = pct_return(nifty_hist, 21)
+        nifty_3m = pct_return(nifty_hist, 63)
+        nifty_6m = pct_return(nifty_hist, 126)
+
+        sector_1m = pct_return(sector_hist, 21)
+        sector_3m = pct_return(sector_hist, 63)
+        sector_6m = pct_return(sector_hist, 126)
+
+        # Derived comparisons
+        def diff(a, b):
+            if a is None or b is None:
+                return None
+            return round(a - b, 1)
+
+        return {
+            'stock_1m': stock_1m,
+            'stock_3m': stock_3m,
+            'stock_6m': stock_6m,
+            'nifty500_1m': nifty_1m,
+            'nifty500_3m': nifty_3m,
+            'nifty500_6m': nifty_6m,
+            'sector_index': sector_ticker,
+            'sector_1m': sector_1m,
+            'sector_3m': sector_3m,
+            'sector_6m': sector_6m,
+            'stock_vs_nifty_1m': diff(stock_1m, nifty_1m),
+            'stock_vs_nifty_3m': diff(stock_3m, nifty_3m),
+            'stock_vs_nifty_6m': diff(stock_6m, nifty_6m),
+            'stock_vs_sector_1m': diff(stock_1m, sector_1m),
+            'stock_vs_sector_3m': diff(stock_3m, sector_3m),
+            'stock_vs_sector_6m': diff(stock_6m, sector_6m),
+            'sector_vs_nifty_1m': diff(sector_1m, nifty_1m),
+            'sector_vs_nifty_3m': diff(sector_3m, nifty_3m),
+            'sector_vs_nifty_6m': diff(sector_6m, nifty_6m),
+        }
+
+    except Exception:
+        return None
