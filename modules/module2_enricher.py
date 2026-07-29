@@ -55,13 +55,50 @@ def get_analyst_data(ticker):
             'implied_upside_pct': None
         }
 import requests
+
+
+import json
+import os
 from datetime import datetime, timedelta
 
-def get_news_headlines(company_name, ticker):
-    """Fetch last 7 days of news headlines from NewsAPI."""
+NEWS_CACHE_PATH = "data/cache/news_cache.json"
+
+def _load_news_cache():
+    """Load news cache from disk."""
     try:
-        end_date = datetime.today().strftime('%Y-%m-%d')
-        start_date = (datetime.today() - timedelta(days=7)).strftime('%Y-%m-%d')
+        with open(NEWS_CACHE_PATH, 'r') as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+def _save_news_cache(cache):
+    """Save news cache to disk."""
+    os.makedirs(os.path.dirname(NEWS_CACHE_PATH), exist_ok=True)
+    with open(NEWS_CACHE_PATH, 'w') as f:
+        json.dump(cache, f)
+
+def get_news_headlines(company_name, ticker):
+    """Fetch last 7 days of news headlines from NewsAPI with 24hr caching."""
+
+    # Validate API key
+    if not NEWS_API_KEY:
+        print("WARNING: NEWS_API_KEY not loaded from .env")
+        return []
+
+    # Check cache
+    cache = _load_news_cache()
+    cache_key = ticker
+    now = datetime.today()
+
+    if cache_key in cache:
+        cached_time = datetime.fromisoformat(cache[cache_key]['timestamp'])
+        if (now - cached_time).total_seconds() < 86400:  # 24 hours
+            return cache[cache_key]['headlines']
+
+    # Fetch from NewsAPI
+    try:
+        end_date = now.strftime('%Y-%m-%d')
+        start_date = (now - timedelta(days=7)).strftime('%Y-%m-%d')
 
         url = 'https://newsapi.org/v2/everything'
         params = {
@@ -77,7 +114,11 @@ def get_news_headlines(company_name, ticker):
         response = requests.get(url, params=params)
         data = response.json()
 
-        if data.get('status') != 'ok' or not data.get('articles'):
+        if data.get('status') != 'ok':
+            print(f"WARNING: NewsAPI error for {ticker}: {data.get('message', 'unknown error')}")
+            return []
+
+        if not data.get('articles'):
             return []
 
         headlines = []
@@ -92,9 +133,17 @@ def get_news_headlines(company_name, ticker):
             if len(headlines) == 5:
                 break
 
+        # Save to cache
+        cache[cache_key] = {
+            'timestamp': now.isoformat(),
+            'headlines': headlines
+        }
+        _save_news_cache(cache)
+
         return headlines
 
-    except Exception:
+    except Exception as e:
+        print(f"WARNING: News fetch failed for {ticker}: {e}")
         return []
 
 
@@ -176,59 +225,55 @@ def get_price_levels(ticker):
     except Exception:
         return None
 
-def get_relative_strength(ticker, sector):
-    """Calculate stock returns vs Nifty 500 and sector index over 1M, 3M, 6M."""
+def get_relative_strength(ticker, sector, index_data):
+    """Calculate stock returns vs Nifty 500 and sector index over 1M, 3M, 6M.
+    Uses pre-fetched index_data from get_index_data() to avoid redundant downloads."""
     try:
         from datetime import datetime, timedelta
         end = datetime.today()
         start = end - timedelta(days=365)
 
         SECTOR_INDEX_MAP = {
-            'Metals & Mining': '^CNXMETAL',
-            'Automobile and Auto Components': '^CNXAUTO',
-            'Healthcare': '^CNXPHARMA',
-            'Information Technology': '^CNXIT',
-            'Fast Moving Consumer Goods': '^CNXFMCG',
-            'Financial Services': '^NSEBANK',
-            'Power': '^CNXENERGY',
-            'Oil Gas & Consumable Fuels': '^CNXENERGY',
-            'Consumer Durables': '^CNXCONSUMPTION',
-            'Capital Goods': '^CNXINFRA',
-            'Construction': '^CNXINFRA',
-            'Realty': '^CNXREALTY',
+            'Metals & Mining': 'metal',
+            'Automobile and Auto Components': 'auto',
+            'Healthcare': 'pharma',
+            'Information Technology': 'it',
+            'Fast Moving Consumer Goods': 'fmcg',
+            'Financial Services': 'bank',
+            'Power': 'energy',
+            'Oil Gas & Consumable Fuels': 'energy',
+            'Consumer Durables': 'consumption',
+            'Capital Goods': 'infra',
+            'Construction': 'infra',
+            'Realty': 'realty',
         }
 
-        sector_ticker = SECTOR_INDEX_MAP.get(sector, None)
+        sector_key = SECTOR_INDEX_MAP.get(sector, None)
 
+        # Only fetch individual stock data — index data comes pre-fetched
         stock_hist = yf.download(f"{ticker}.NS", start=start, end=end, progress=False)['Close'].squeeze()
-        nifty_hist = yf.download('^CRSLDX', start=start, end=end, progress=False)['Close'].squeeze()
-
-        sector_hist = None
-        if sector_ticker:
-            sector_hist = yf.download(sector_ticker, start=start, end=end, progress=False)['Close'].squeeze()
+        nifty_hist = index_data.get('nifty500')
+        sector_hist = index_data.get(sector_key) if sector_key else None
 
         def pct_return(series, days):
             if series is None or len(series) < days:
                 return None
             return round(float((series.iloc[-1] - series.iloc[-days]) / series.iloc[-days] * 100), 1)
 
-        stock_1m = pct_return(stock_hist, 21)
-        stock_3m = pct_return(stock_hist, 63)
-        stock_6m = pct_return(stock_hist, 126)
-
-        nifty_1m = pct_return(nifty_hist, 21)
-        nifty_3m = pct_return(nifty_hist, 63)
-        nifty_6m = pct_return(nifty_hist, 126)
-
-        sector_1m = pct_return(sector_hist, 21)
-        sector_3m = pct_return(sector_hist, 63)
-        sector_6m = pct_return(sector_hist, 126)
-
-        # Derived comparisons
         def diff(a, b):
             if a is None or b is None:
                 return None
             return round(a - b, 1)
+
+        stock_1m = pct_return(stock_hist, 21)
+        stock_3m = pct_return(stock_hist, 63)
+        stock_6m = pct_return(stock_hist, 126)
+        nifty_1m = pct_return(nifty_hist, 21)
+        nifty_3m = pct_return(nifty_hist, 63)
+        nifty_6m = pct_return(nifty_hist, 126)
+        sector_1m = pct_return(sector_hist, 21)
+        sector_3m = pct_return(sector_hist, 63)
+        sector_6m = pct_return(sector_hist, 126)
 
         return {
             'stock_1m': stock_1m,
@@ -237,7 +282,7 @@ def get_relative_strength(ticker, sector):
             'nifty500_1m': nifty_1m,
             'nifty500_3m': nifty_3m,
             'nifty500_6m': nifty_6m,
-            'sector_index': sector_ticker,
+            'sector_index': sector_key,
             'sector_1m': sector_1m,
             'sector_3m': sector_3m,
             'sector_6m': sector_6m,

@@ -214,18 +214,30 @@ def _get_fundamentals(ticker):
         bs = stock.balance_sheet
         cf = stock.cashflow
 
+        equities = bs.loc['Stockholders Equity'].iloc[:3]
+        equity = equities.iloc[0]
+
+        # Negative or zero equity makes ROE and D/E meaningless —
+        # a negative D/E from negative equity can pass a naive
+        # "< threshold" check even for an insolvent company.
+        if equity <= 0 or (equities <= 0).any():
+            return {
+                'roe_3yr': None, 'de_current': None, 'de_trend': None,
+                'fcf_cr': None, 'rev_growth_pct': None, 'op_growth_pct': None,
+                'margin_trend': None, 'data_completeness': 'PARTIAL',
+                'manual_review': 'Negative or zero equity — ROE/D-E invalid'
+            }
+
         # ROE 3yr average
         net_incomes = fin.loc['Net Income'].iloc[:3]
-        equities = bs.loc['Stockholders Equity'].iloc[:3]
         roe_3yr = ((net_incomes / equities) * 100).mean()
 
         # D/E current
         total_debt = bs.loc['Total Debt'].iloc[0]
-        equity = bs.loc['Stockholders Equity'].iloc[0]
         de_current = total_debt / equity
 
         # D/E trend
-        de_years = bs.loc['Total Debt'].iloc[:3] / bs.loc['Stockholders Equity'].iloc[:3]
+        de_years = bs.loc['Total Debt'].iloc[:3] / equities
         if de_years.iloc[0] < de_years.iloc[1]:
             de_trend = 'IMPROVING'
         elif de_years.iloc[0] > de_years.iloc[1]:
@@ -266,16 +278,17 @@ def _get_fundamentals(ticker):
             'rev_growth_pct': round(rev_growth, 2),
             'op_growth_pct': round(op_growth, 2),
             'margin_trend': margin_trend,
-            'data_completeness': 'FULL'
+            'data_completeness': 'FULL',
+            'manual_review': None
         }
 
     except Exception as e:
         return {
             'roe_3yr': None, 'de_current': None, 'de_trend': None,
             'fcf_cr': None, 'rev_growth_pct': None, 'op_growth_pct': None,
-            'margin_trend': None, 'data_completeness': 'PARTIAL'
+            'margin_trend': None, 'data_completeness': 'PARTIAL',
+            'manual_review': None
         }
-
 
 def run_fundamental_filter(df):
     """Filter stocks using ROE, D/E, FCF, revenue and operating profit growth."""
@@ -306,14 +319,13 @@ def run_fundamental_filter(df):
         # Fetch fundamentals
         metrics = _get_fundamentals(ticker)
 
-        # If all data missing — skip
+        # If all data missing — route to borderline with partial flag
         if metrics['data_completeness'] == 'PARTIAL' and metrics['roe_3yr'] is None:
             result = row.copy()
             for key, value in metrics.items():
                 result[key] = value
             result['quality_tag'] = 'PARTIAL'
             result['relaxed_criteria'] = None
-            result['manual_review'] = None
             borderline_pass.append(result)
             continue
 
@@ -332,7 +344,6 @@ def run_fundamental_filter(df):
         result = row.copy()
         for key, value in metrics.items():
             result[key] = value
-        result['manual_review'] = None
 
         # Strict pass — all 5
         if score == FUNDAMENTAL_MIN_STRICT:
@@ -352,7 +363,7 @@ def run_fundamental_filter(df):
             result['relaxed_criteria'] = ', '.join(failed)
             borderline_pass.append(result)
 
-        # Rejected — less than 4
+        # Rejected
         else:
             continue
 
