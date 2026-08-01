@@ -1,6 +1,8 @@
-.env
+﻿.env
 venv/
 __pycache__/
 *.pyc
 logs/
 data/cache/
+test_output.json
+check_results.py

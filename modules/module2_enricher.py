@@ -11,11 +11,13 @@
 import yfinance as yf
 import os
 from dotenv import load_dotenv
+import pandas as pd
+import feedparser
+from urllib.parse import quote
 
 load_dotenv()
 
 NEWS_API_KEY = os.getenv('NEWS_API_KEY')
-
 
 def get_analyst_data(ticker):
     """Fetch analyst consensus and price targets from yfinance."""
@@ -25,10 +27,22 @@ def get_analyst_data(ticker):
 
         current_price = info.get('currentPrice')
         target_mean = info.get('targetMeanPrice')
-        recommendation = info.get('recommendationKey', 'N/A').replace('_', ' ').title()
-        num_analysts = info.get('numberOfAnalystOpinions')
         target_high = info.get('targetHighPrice')
         target_low = info.get('targetLowPrice')
+        num_analysts = info.get('numberOfAnalystOpinions')
+
+        raw_recommendation = info.get('recommendationKey', 'N/A')
+        # yfinance sometimes returns the literal string "none" when there's
+        # genuinely no analyst recommendation on file — this is different
+        # from the key being absent entirely. Without this check, "none"
+        # gets title-cased into "None", which looks identical to Python's
+        # None when printed but isn't caught by any `is None` check
+        # downstream, silently producing "Consensus: None" in the brief
+        # even when other analyst fields (count, target) are populated.
+        if raw_recommendation is None or raw_recommendation.lower() == 'none':
+            recommendation = None
+        else:
+            recommendation = raw_recommendation.replace('_', ' ').title()
 
         implied_upside = None
         if current_price and target_mean:
@@ -61,91 +75,140 @@ import json
 import os
 from datetime import datetime, timedelta
 
-NEWS_CACHE_PATH = "data/cache/news_cache.json"
+def _is_relevant(headline_text, company_name):
+    """
+    Basic relevance check: does the headline actually mention the
+    company? Without this, broad news searches can pull in loosely
+    related but genuinely unrelated articles (e.g. a different
+    company in the same industry, or a name that partially matches).
+    """
+    # Use just the first word of the company name for matching, since
+    # official names often carry suffixes (Ltd, Limited) that won't
+    # appear in casual headline phrasing.
+    key_term = company_name.split()[0].lower()
+    return key_term in headline_text.lower()
 
-def _load_news_cache():
-    """Load news cache from disk."""
+
+def _fetch_google_news_rss(company_name, ticker):
+    """
+    Primary news source: Google News RSS, scoped to Indian financial
+    press via hl/gl/ceid params, restricted to last 7 days via when:7d.
+    Filters results through _is_relevant() before accepting, since
+    Google's search-based matching can surface loosely related but
+    genuinely unrelated articles.
+    Returns a list of headline dicts, or [] if nothing found/parseable.
+    """
+    query = quote(f"{company_name} when:7d")
+    url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
+
     try:
-        with open(NEWS_CACHE_PATH, 'r') as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-def _save_news_cache(cache):
-    """Save news cache to disk."""
-    os.makedirs(os.path.dirname(NEWS_CACHE_PATH), exist_ok=True)
-    with open(NEWS_CACHE_PATH, 'w') as f:
-        json.dump(cache, f)
-
-def get_news_headlines(company_name, ticker):
-    """Fetch last 7 days of news headlines from NewsAPI with 24hr caching."""
-
-    # Validate API key
-    if not NEWS_API_KEY:
-        print("WARNING: NEWS_API_KEY not loaded from .env")
-        return []
-
-    # Check cache
-    cache = _load_news_cache()
-    cache_key = ticker
-    now = datetime.today()
-
-    if cache_key in cache:
-        cached_time = datetime.fromisoformat(cache[cache_key]['timestamp'])
-        if (now - cached_time).total_seconds() < 86400:  # 24 hours
-            return cache[cache_key]['headlines']
-
-    # Fetch from NewsAPI
-    try:
-        end_date = now.strftime('%Y-%m-%d')
-        start_date = (now - timedelta(days=7)).strftime('%Y-%m-%d')
-
-        url = 'https://newsapi.org/v2/everything'
-        params = {
-            'q': f'"{company_name}" stock OR "{company_name}" shares OR "{company_name}" results',
-            'from': start_date,
-            'to': end_date,
-            'language': 'en',
-            'sortBy': 'relevancy',
-            'pageSize': 20,
-            'apiKey': NEWS_API_KEY
-        }
-
-        response = requests.get(url, params=params)
-        data = response.json()
-
-        if data.get('status') != 'ok':
-            print(f"WARNING: NewsAPI error for {ticker}: {data.get('message', 'unknown error')}")
-            return []
-
-        if not data.get('articles'):
-            return []
-
+        feed = feedparser.parse(url)
         headlines = []
-        for article in data['articles']:
-            title = article.get('title', '')
-            if company_name.lower() in title.lower():
-                headlines.append({
-                    'headline': title,
-                    'source': article.get('source', {}).get('name'),
-                    'date': article.get('publishedAt', '')[:10]
-                })
+        for entry in feed.entries[:10]:  # pull a few extra since some will be filtered out
+            title = entry.get('title', '')
+            if ' - ' in title:
+                headline_text, source = title.rsplit(' - ', 1)
+            else:
+                headline_text, source = title, 'Unknown source'
+
+            if not _is_relevant(headline_text, company_name):
+                continue
+
+            published = entry.get('published', '')
+            date_str = published[:16] if published else 'date unknown'
+
+            headlines.append({
+                'headline': headline_text.strip(),
+                'source': source.strip(),
+                'date': date_str
+            })
+
             if len(headlines) == 5:
                 break
 
-        # Save to cache
-        cache[cache_key] = {
-            'timestamp': now.isoformat(),
-            'headlines': headlines
-        }
-        _save_news_cache(cache)
-
         return headlines
-
     except Exception as e:
-        print(f"WARNING: News fetch failed for {ticker}: {e}")
+        print(f"WARNING: Google News RSS fetch failed for {ticker} — {e}")
         return []
 
+
+def _fetch_yfinance_news(ticker, company_name):
+    """
+    Fallback news source: yfinance's own ticker-associated news feed.
+    Ticker-based rather than keyword-based, so structurally less prone
+    to false matches than a text search — but still filtered through
+    _is_relevant() for consistency and defense-in-depth.
+    """
+    try:
+        stock = yf.Ticker(f"{ticker}.NS")
+        raw_news = stock.news
+        headlines = []
+        for item in raw_news[:10]:
+            content = item.get('content', item)
+            title = content.get('title', 'Untitled')
+
+            if not _is_relevant(title, company_name):
+                continue
+
+            source = content.get('provider', {}).get('displayName', 'Unknown source') \
+                if isinstance(content.get('provider'), dict) else 'Unknown source'
+            pub_date = content.get('pubDate', '')[:10] if content.get('pubDate') else 'date unknown'
+
+            headlines.append({
+                'headline': title,
+                'source': source,
+                'date': pub_date
+            })
+
+            if len(headlines) == 5:
+                break
+
+        return headlines
+    except Exception as e:
+        print(f"WARNING: yfinance news fetch failed for {ticker} — {e}")
+        return []
+
+
+def get_news_headlines(company_name, ticker):
+    """
+    Fetch last 7 days of news headlines for a stock.
+
+    Tries Google News RSS first (India-scoped, better coverage of
+    Indian mid/small-caps than global news APIs), falls back to
+    yfinance's ticker-based news feed if RSS returns nothing.
+    Both sources are filtered for relevance before being accepted.
+
+    Caches combined result for 24 hours per ticker.
+    """
+    cache_path = 'data/cache/news_cache.json'
+
+    try:
+        with open(cache_path, 'r') as f:
+            cache = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        cache = {}
+
+    if ticker in cache:
+        cached_time = datetime.fromisoformat(cache[ticker]['timestamp'])
+        if datetime.now() - cached_time < timedelta(hours=24):
+            return cache[ticker]['headlines']
+
+    headlines = _fetch_google_news_rss(company_name, ticker)
+
+    if not headlines:
+        headlines = _fetch_yfinance_news(ticker, company_name)
+
+    cache[ticker] = {
+        'timestamp': datetime.now().isoformat(),
+        'headlines': headlines
+    }
+    try:
+        with open(cache_path, 'w') as f:
+            json.dump(cache, f, indent=2)
+    except Exception as e:
+        print(f"WARNING: Could not write news cache for {ticker} — {e}")
+
+    return headlines
 
 def get_price_levels(ticker):
     """Calculate key price levels, Fibonacci, volume analysis and support zones."""
@@ -157,15 +220,15 @@ def get_price_levels(ticker):
         close = hist_2y['Close']
         volume = hist_2y['Volume']
 
-        ath = round(close_max.max(), 2)
-        week52_high = round(close.tail(252).max(), 2)
-        week52_low = round(close.tail(252).min(), 2)
-        current = round(close.iloc[-1], 2)
+        ath = round(float(close_max.max()), 2)
+        week52_high = round(float(close.tail(252).max()), 2)
+        week52_low = round(float(close.tail(252).min()), 2)
+        current = round(float(close.iloc[-1]), 2)
 
         # 200 DMA and 50 DMA
-        dma_200 = round(close.rolling(200).mean().iloc[-1], 2)
-        dma_50 = round(close.rolling(50).mean().iloc[-1], 2)
-        dma_slope = close.rolling(200).mean().iloc[-1] - close.rolling(200).mean().iloc[-20]
+        dma_200 = round(float(close.rolling(200).mean().iloc[-1]), 2)
+        dma_50 = round(float(close.rolling(50).mean().iloc[-1]), 2)
+        dma_slope = float(close.rolling(200).mean().iloc[-1] - close.rolling(200).mean().iloc[-20])
         dma_slope_direction = 'positive' if dma_slope > 0 else 'negative'
 
         # Fibonacci retracements from ATH to 52W low
@@ -180,7 +243,7 @@ def get_price_levels(ticker):
         nearest_fib_price = fib_levels[nearest_fib]
 
         # Round number support
-        round_support = (current // 50) * 50
+        round_support = float((current // 50) * 50)
         round_resistance = round_support + 50
 
         # Entry zone — within 2% of nearest Fibonacci support
@@ -191,8 +254,8 @@ def get_price_levels(ticker):
         stop_loss = round(max(entry_low * 0.93, week52_low * 0.97), 2)
 
         # Volume analysis
-        avg_volume_30d = volume.tail(30).mean()
-        avg_volume_20d = volume.tail(20).mean()
+        avg_volume_30d = float(volume.tail(30).mean())
+        avg_volume_20d = float(volume.tail(20).mean())
         volume_trend = 'RISING' if avg_volume_20d > avg_volume_30d else 'FALLING'
 
         # Volume spike — any day in last 30 days with 2x average volume
@@ -224,6 +287,10 @@ def get_price_levels(ticker):
 
     except Exception:
         return None
+
+
+
+
 
 def get_relative_strength(ticker, sector, index_data):
     """Calculate stock returns vs Nifty 500 and sector index over 1M, 3M, 6M.
@@ -299,3 +366,252 @@ def get_relative_strength(ticker, sector, index_data):
 
     except Exception:
         return None
+
+def get_earnings_calendar(ticker):
+    """
+    Fetch the next earnings date for a stock and flag if it's imminent.
+
+    earnings_warning  = True if earnings are within 14 days
+    earnings_imminent = True if earnings are within 7 days
+    """
+    from datetime import datetime
+
+    try:
+        stock = yf.Ticker(f"{ticker}.NS")
+        calendar = stock.calendar
+
+        earnings_date = None
+        if calendar and 'Earnings Date' in calendar:
+            dates = calendar['Earnings Date']
+            # yfinance sometimes returns a list of possible dates (a range)
+            # rather than a single confirmed date — take the earliest one
+            if isinstance(dates, list) and len(dates) > 0:
+                earnings_date = dates[0]
+            elif dates:
+                earnings_date = dates
+
+        if earnings_date is None:
+            return {
+                'next_earnings_date': None,
+                'days_until_earnings': None,
+                'earnings_warning': False,
+                'earnings_imminent': False,
+                'data_completeness': 'PARTIAL'
+            }
+
+        today = datetime.today().date()
+        days_until = (earnings_date - today).days
+
+        # A negative days_until means yfinance returned a past date —
+        # not the "next" earnings date as expected. Don't trust it as
+        # a forward-looking signal in that case.
+        if days_until < 0:
+            return {
+                'next_earnings_date': earnings_date.isoformat(),
+                'days_until_earnings': days_until,
+                'earnings_warning': False,
+                'earnings_imminent': False,
+                'data_completeness': 'PARTIAL'
+            }
+
+        return {
+            'next_earnings_date': earnings_date.isoformat(),
+            'days_until_earnings': days_until,
+            'earnings_warning': days_until <= 14,
+            'earnings_imminent': days_until <= 7,
+            'data_completeness': 'FULL'
+        }
+
+    except Exception as e:
+        print(f"WARNING: get_earnings_calendar failed for {ticker} — {e}")
+        return {
+            'next_earnings_date': None,
+            'days_until_earnings': None,
+            'earnings_warning': False,
+            'earnings_imminent': False,
+            'data_completeness': 'PARTIAL'
+        }
+
+def get_accounting_flags(ticker):
+    """
+    Detect accounting red flags for one stock:
+    - Receivables growing faster than revenue (>15pp gap)
+    - PAT vs CFO divergence (profit up >20%, cash flow flat/negative)
+    - Cash Conversion Cycle (CCC) trend over 3 years
+
+    Flags are warnings, not disqualifiers — surfaced in the brief
+    for human review, never used to silently reject a stock.
+    """
+    try:
+        stock = yf.Ticker(f"{ticker}.NS")
+        fin = stock.financials
+        bs = stock.balance_sheet
+
+        flags = {
+            'receivables_growth_flag': False,
+            'receivables_note': None,
+            'pat_cfo_divergence': False,
+            'pat_cfo_note': None,
+            'ccc_trend': None,
+            'ccc_values': None,
+            'data_completeness': 'FULL'
+        }
+
+        missing_fields = []
+
+        # ── Check 1: Receivables vs Revenue ──────────────────────
+        try:
+            receivables = bs.loc['Accounts Receivable'].iloc[:2]
+            revenue = fin.loc['Total Revenue'].iloc[:2]
+
+            rev_prior = revenue.iloc[1]
+            recv_prior = receivables.iloc[1]
+
+            if rev_prior == 0 or recv_prior == 0:
+                missing_fields.append('receivables_growth (zero base year)')
+            else:
+                rev_growth = (revenue.iloc[0] - rev_prior) / rev_prior * 100
+                recv_growth = (receivables.iloc[0] - recv_prior) / recv_prior * 100
+                gap = recv_growth - rev_growth
+
+                flags['receivables_growth_flag'] = bool(gap > 15)
+                flags['receivables_note'] = (
+                    f"Receivables grew {recv_growth:.1f}% vs revenue growth "
+                    f"{rev_growth:.1f}% — gap of {gap:.1f}pp"
+                )
+        except (KeyError, IndexError):
+            missing_fields.append('receivables_growth')
+
+        # ── Check 2: PAT vs CFO divergence ───────────────────────
+        try:
+            cf = stock.cashflow
+            net_income = fin.loc['Net Income'].iloc[:2]
+            cfo = cf.loc['Operating Cash Flow'].iloc[:2]
+
+            ni_prior = net_income.iloc[1]
+            if ni_prior == 0:
+                missing_fields.append('pat_cfo_divergence (zero base year)')
+            else:
+                pat_growth = (net_income.iloc[0] - ni_prior) / ni_prior * 100
+                cfo_current = cfo.iloc[0]
+                cfo_prior = cfo.iloc[1]
+                cfo_flat_or_negative = cfo_current <= cfo_prior or cfo_current <= 0
+
+                flags['pat_cfo_divergence'] = bool(pat_growth > 20 and cfo_flat_or_negative)
+                flags['pat_cfo_note'] = (
+                    f"PAT grew {pat_growth:.1f}% YoY, CFO went from "
+                    f"₹{cfo_prior/1e7:.0f}Cr to ₹{cfo_current/1e7:.0f}Cr"
+                )
+        except (KeyError, IndexError):
+            missing_fields.append('pat_cfo_divergence')
+
+        # ── Check 3: Cash Conversion Cycle trend (3yr) ───────────
+        try:
+            receivables_3yr = bs.loc['Accounts Receivable'].iloc[:3]
+            inventory_3yr = bs.loc['Inventory'].iloc[:3]
+            payables_3yr = bs.loc['Payables'].iloc[:3]
+            cogs_3yr = fin.loc['Cost Of Revenue'].iloc[:3]
+            revenue_3yr = fin.loc['Total Revenue'].iloc[:3]
+
+            ccc_values = []
+            for i in range(3):
+                cogs_i = cogs_3yr.iloc[i]
+                if cogs_i == 0 or pd.isna(cogs_i):
+                    ccc_values.append(None)
+                    continue
+
+                recv_days = (receivables_3yr.iloc[i] / revenue_3yr.iloc[i]) * 365
+                inv_days = (inventory_3yr.iloc[i] / cogs_i) * 365
+                pay_days = (payables_3yr.iloc[i] / cogs_i) * 365
+                ccc = recv_days + inv_days - pay_days
+                ccc_values.append(round(float(ccc), 1))
+
+            if ccc_values[0] is not None and ccc_values[1] is not None:
+                if ccc_values[0] < ccc_values[1]:
+                    ccc_trend = 'IMPROVING'
+                elif ccc_values[0] > ccc_values[1]:
+                    ccc_trend = 'DETERIORATING'
+                else:
+                    ccc_trend = 'STABLE'
+                flags['ccc_trend'] = ccc_trend
+                flags['ccc_values'] = ccc_values
+            else:
+                missing_fields.append('ccc_trend (unusable COGS/revenue in recent years)')
+
+        except (KeyError, IndexError):
+            missing_fields.append('ccc_trend')
+
+        if missing_fields:
+            flags['data_completeness'] = 'PARTIAL'
+            flags['missing_fields'] = missing_fields
+        else:
+            flags['missing_fields'] = []
+
+        return flags
+
+    except Exception as e:
+        print(f"WARNING: get_accounting_flags failed for {ticker} — {e}")
+        return {
+            'receivables_growth_flag': False, 'receivables_note': None,
+            'pat_cfo_divergence': False, 'pat_cfo_note': None,
+            'ccc_trend': None, 'ccc_values': None,
+            'data_completeness': 'PARTIAL', 'missing_fields': ['all — fetch failed']
+        }
+def enrich_stock(row, index_data):
+    """
+    Master enrichment function — combines all module2 data sources into
+    one dictionary for a single stock.
+
+    Parameters:
+        row        — a row from df_strict or df_borderline (pandas Series),
+                     must contain at minimum: ticker, company_name, sector
+        index_data — pre-fetched Nifty 500 + sector index data from
+                     module0.get_index_data(), reused across all stocks
+
+    Each underlying function already handles its own failures gracefully
+    (returns None/PARTIAL rather than raising) — this function's job is
+    just to assemble those results, not to add new error handling on top.
+    """
+    ticker = row['ticker']
+    company_name = row['company_name']
+    sector = row['sector']
+
+    analyst_data = get_analyst_data(ticker)
+    news_headlines = get_news_headlines(company_name, ticker)
+    price_levels = get_price_levels(ticker)
+    relative_strength = get_relative_strength(ticker, sector, index_data)
+    earnings_calendar = get_earnings_calendar(ticker)
+    accounting_flags = get_accounting_flags(ticker)
+
+    # Track which sections came back unusable, so downstream code
+    # (Module 3, Streamlit) can flag data gaps without re-deriving this
+    missing_sections = []
+    if price_levels is None:
+        missing_sections.append('price_levels')
+    if relative_strength is None:
+        missing_sections.append('relative_strength')
+
+    enriched = {
+        'ticker': ticker,
+        'company_name': company_name,
+        'sector': sector,
+
+        # From Stage 1/2 screening (already present on the row)
+        'quality_tag': row.get('quality_tag'),
+        'signal_tag': row.get('tag'),
+        'swing_score': row.get('swing_score'),
+        'lt_score': row.get('lt_score'),
+
+        # Module 2 enrichment
+        'analyst_data': analyst_data,
+        'news_headlines': news_headlines,
+        'price_levels': price_levels,
+        'relative_strength': relative_strength,
+        'earnings_calendar': earnings_calendar,
+        'accounting_flags': accounting_flags,
+
+        'missing_sections': missing_sections,
+        'data_completeness': 'PARTIAL' if missing_sections else 'FULL',
+    }
+
+    return enriched
